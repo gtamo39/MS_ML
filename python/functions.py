@@ -591,6 +591,20 @@ def ensure_fbx_plate(df):
     return df.assign(plate=df['uniquecontrast'].astype(str).str.split('_complement_').str[-1])
 
 
+def fbx_glues_report(df):
+    """
+    Give ``px_fbx_glues_report`` the columns of the other REPORT tables. Since 2026-12, the table holds the
+    validation report sheet. It keeps the batch id in ``molecule_batch_id``, not in ``srbnumber``. It keeps the
+    genes in ``target_`` when ``target`` is empty. Port of ``Px_interface._glues_report`` (2026-12-01).
+
+    :param df df: a ``px_fbx_glues_report`` frame.
+    :return: the frame, with ``srbnumber``, and with ``target`` filled from ``target_``.
+    """
+    if 'target_' in df:
+        df = df.assign(target=df['target'].fillna(df['target_'])).drop(columns='target_')
+    return df if 'srbnumber' in df else df.rename(columns={'molecule_batch_id': 'srbnumber'})
+
+
 def format_fbx_frames(measure, report, *, control_compounds=(), contaminants=(),
                       drop_plate_substr=('MLN', 'KO', 'Eval'),
                       dfraw_cols=FBX_DFRAW_COLS, label='', verbose=True):
@@ -768,6 +782,8 @@ def load_fbx_rds(host, *, database='postgres', cred_file='~/.px_db_password',
        one tranche, named ``YYYYMMDD``.
     4. ``archive_dir`` (``PX_ARCHIVE_DIR``) fills the experiments the database lacks. On a
        contrast in both, the database wins.
+    5. Since 2026-12, ``px_fbx_glues_report`` keeps its batch ids in ``molecule_batch_id`` and its genes in
+       ``target_``. :func:`fbx_glues_report` gives it the columns of the other REPORT tables, as in Px_interface.
 
     :param str host: RDS endpoint (config ``RDS_HOST``).
     :param str database: database name (config ``RDS_DATABASE``).
@@ -789,8 +805,8 @@ def load_fbx_rds(host, *, database='postgres', cred_file='~/.px_db_password',
                              cred_file=cred_file, ca_bundle=ca_bundle)
     # the date of each experiment: PX_DATES, else the CDD batch date of its (batch, plate) pair
     report = None if cdd_dates is None else pd.concat(
-        [ensure_fbx_plate(read(table=t)) for t in ('px_fbx_report', 'px_fbx_glues_report')]
-        + [ensure_fbx_plate(pd.read_parquet(os.path.join(archive_dir, 'fbx_report.parquet')))], ignore_index=True)
+        [ensure_fbx_plate(d) for d in (read(table='px_fbx_report'), fbx_glues_report(read(table='px_fbx_glues_report')),
+                                       pd.read_parquet(os.path.join(archive_dir, 'fbx_report.parquet')))], ignore_index=True)
     uc2date = fbx_dates(px_dates, report, cdd_dates, verbose=verbose)
 
     frames = {}
@@ -798,6 +814,7 @@ def load_fbx_rds(host, *, database='postgres', cred_file='~/.px_db_password',
                                  ('report', ['uniquecontrast'], 'px_fbx_report', 'px_fbx_glues_report')):
         # newest insert per row, inside the dated scope
         m, v = (read(table=t).sort_values('id').drop_duplicates(key, keep='last') for t in (main, val))
+        v = fbx_glues_report(v) if kind == 'report' else v
         n_out = len((set(m['uniquecontrast']) | set(v['uniquecontrast'])) - set(uc2date))
         m, v = (d[d['uniquecontrast'].isin(uc2date)] for d in (m, v))
 
@@ -856,7 +873,7 @@ def cdd_vault_df(columns, vault=7108, token_file='~/.cdd_token', page_size=1000)
 
 def cdd_px_sources(protocol, vault=7108, token_file='~/.cdd_token'):
     """
-    Read the ``Source`` and ``Date`` readouts of a CDD proteomics protocol (config ``CDD_PX_PROTOCOL``:
+    Read the readouts that MS_ML uses from a CDD proteomics protocol (config ``CDD_PX_PROTOCOL``:
     'MSData - Proteomics activities'), one row per protocol row, with the batch and the plate that the row
     describes. GET requests only, through the ``~/CDD_Vault_API`` helpers (``MS_build_ML`` puts them on
     sys.path). The token stays in the session and is never printed.
@@ -864,19 +881,23 @@ def cdd_px_sources(protocol, vault=7108, token_file='~/.cdd_token'):
     :param int protocol: CDD protocol id.
     :param int vault: CDD vault id.
     :param str token_file: one-line CDD token file.
-    :return: df with ``molecule_batch_identifier``, ``plate``, ``source`` (upper-cased: SERAC / BMS / EVOTEC)
-             and ``date`` (a batch date that the upload file gives a group of plates, read from the text
-             ``dd.mm.yyyy``; NaT when it is missing).
+    :return: df with ``molecule_batch_identifier``, ``plate``, ``source`` (upper-cased: SERAC / BMS / EVOTEC),
+             ``date`` (a batch date that the upload file gives a group of plates, read from the text
+             ``dd.mm.yyyy``; NaT when it is missing), ``ligase`` (upper-cased: FBXO31 / UBR), ``ndown``
+             (``Nr. Down``, a number) and ``activity`` (``Cmpd Activity``, the ndown bin label).
     """
     from get_library import load_token, make_session
     from get_protocol_data import protocol_rows, readout_names
     s = make_session(load_token(token_file))
     rid = {name: str(i) for i, name in readout_names(s, vault, protocol).items()}
-    cols = {'molecule_batch_identifier': 'Molecule-Batch ID', 'plate': 'MSPlate', 'source': 'Source', 'date': 'Date'}
+    cols = {'molecule_batch_identifier': 'Molecule-Batch ID', 'plate': 'MSPlate', 'source': 'Source', 'date': 'Date',
+            'ligase': 'Ligase', 'ndown': 'Nr. Down', 'activity': 'Cmpd Activity'}
     out = pd.DataFrame([{k: ((r.get('readouts') or {}).get(rid[n]) or {}).get('value') for k, n in cols.items()}
                         for r in protocol_rows(s, vault, protocol)], columns=list(cols))
     return out.assign(source=out['source'].astype('string').str.strip().str.upper(),
-                      date=pd.to_datetime(out['date'], format='%d.%m.%Y', errors='coerce'))
+                      date=pd.to_datetime(out['date'], format='%d.%m.%Y', errors='coerce'),
+                      ligase=out['ligase'].astype('string').str.strip().str.upper(),
+                      ndown=pd.to_numeric(out['ndown'], errors='coerce'))
 
 
 def cdd_pair_value(exp, cdd, col, agg, batch_col='MoleculeBatchID', plate_col='MSPlate'):
@@ -922,6 +943,43 @@ def tag_fbx_sources(df_raw, MS, sources, exclude=()):
     df_raw = df_raw.assign(source=df_raw['uniquecontrast'].map(keep.set_index('uniquecontrast')['source']))
     MS = MS[~MS['compound'].isin(set(exp['compound']) - set(keep['compound']))]
     return df_raw, MS.assign(source=MS['compound'].map(keep.groupby('compound')['source'].agg(join_sources)))
+
+
+def cdd_ms_rows(cdd, exclude=(), ligases=None, drop_plates=(), drop_plate_substr=()):
+    """
+    One activity row per compound from the CDD proteomics rows (:func:`cdd_px_sources`), in the MS schema.
+    It gives MS the compounds that no FBX tranche holds (config ``MS_FROM_CDD``), and the library its
+    ``Nr. Down`` / ``Cmpd Activity`` columns.
+
+    First the rows of the ``exclude`` sources, of a ligase not in ``ligases``, and of the dropped plates go
+    (``drop_plates`` by name; ``drop_plate_substr`` by substring, case-insensitive, as
+    :func:`format_fbx_frames`). Then each compound keeps one row, by the rules that give a df_raw compound its
+    values: its latest batch (:func:`keep_latest_batch_per_compound`), the latest CDD date of that batch, then
+    the row with the most proteins down (:func:`ms_from_df_raw`). A missing batch, date or count sorts first,
+    so it never wins. ``date`` is the compound's earliest CDD date over the rows that stay (the MS rule: the
+    first screen), ``source`` joins their sources (:func:`join_sources`), and ``origin`` is ``'CDD'``.
+
+    :param df cdd: :func:`cdd_px_sources` output.
+    :param exclude: sources to drop, upper-case (config ``EXCLUDE_SOURCES``).
+    :param ligases: ligases to keep, upper-case (config ``CDD_PX_LIGASES``); None keeps every ligase.
+    :param drop_plates: plate names to drop (the noisy plates of the old tranches).
+    :param drop_plate_substr: plate-name substrings to drop (config ``DROP_PLATE_SUBSTR``).
+    :return: one row per compound, columns ``FBX_MS_COLS`` + ``source``.
+    """
+    ids = cdd['molecule_batch_identifier'].astype(str).str.strip().str.extract(r'^(SRB-\d+)-?(\d+)?$')
+    d, plate = cdd.assign(compound=ids[0], batch=ids[1]), cdd['plate'].astype(str)
+    keep = d['compound'].notna() & ~d['source'].isin(list(exclude)) & ~plate.isin(list(drop_plates))
+    if ligases is not None:
+        keep &= d['ligase'].isin(list(ligases))
+    if len(drop_plate_substr):
+        keep &= ~plate.str.contains('|'.join(drop_plate_substr), case=False, na=False)
+    d = d[keep]
+    # latest batch, then its latest CDD date, then the most proteins down
+    pick = (d.sort_values(['batch', 'date', 'ndown'], na_position='first')
+             .drop_duplicates('compound', keep='last').set_index('compound'))
+    g = d.groupby('compound')
+    return (pick.assign(origin='CDD', date=g['date'].min(), source=g['source'].agg(join_sources))
+            .reset_index()[FBX_MS_COLS + ['source']])
 
 
 def read_validated_cmp(path):

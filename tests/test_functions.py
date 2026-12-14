@@ -309,8 +309,8 @@ class TestLoadFbxRds(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _load(self, **kw):
-        tables = _rds_tables()
+    def _load(self, tables=None, **kw):
+        tables = tables or _rds_tables()
         with unittest.mock.patch.object(fn, 'rds_table', lambda table, **_: tables[table].copy()):
             return fn.load_fbx_rds('fake-host', px_dates=str(self.root / 'PX_dates.csv'),
                                    archive_dir=str(self.root), verbose=False, **kw)
@@ -381,6 +381,37 @@ class TestLoadFbxRds(unittest.TestCase):
         self.assertTrue((msx['origin'] == 'MS20260818').all())
         # uc1 keeps its PX_DATES day, although CDD lists another day for its pair
         self.assertIn('uc1', set(out['20260616'][0]['uniquecontrast']))
+
+    def test_glues_report_of_2026_12(self):
+        """
+        Input: the fake database with px_fbx_glues_report in its columns of 2026-12-01: the batch id in
+        `molecule_batch_id` (no `srbnumber`), the genes in `target_` (`target` empty). PX_DATES dates the glues
+        contrast uc2 alone on 2026-06-20. CDD dates a second glues contrast, which PX_DATES does not date.
+        Expected: the same tranches as the same database in the old columns.
+        Rationale: without `srbnumber`, a glues contrast lost its compound and its CDD date, and a date with glues
+        contrasts only raised KeyError: 0 in format_fbx_frames (MS_ActivityClass, 2026-12-02).
+        """
+        dates = pd.read_csv(self.root / 'PX_dates.csv')
+        dates.loc[dates['uniquecontrast'] == 'uc2', 'date'] = '2026-06-20'
+        dates.to_csv(self.root / 'PX_dates.csv', index=False)
+        old, uc7 = _rds_tables(), 'SRB7_vs_DMSO_complement_Pw77'
+        old['px_fbx_glues'] = pd.concat([old['px_fbx_glues'], pd.DataFrame([dict(
+            id=8, pg='P7', genes='GGG', uniquecontrast=uc7, logfc=-1.2, pvalue=1e-5, adjpval=0.01, significant=1)])],
+            ignore_index=True).drop(columns='plate')
+        g = old['px_fbx_glues_report']
+        old['px_fbx_glues_report'] = pd.concat([g, g.assign(id=8, uniquecontrast=uc7, nr_down=3)], ignore_index=True).drop(columns='plate')
+        new = dict(old, px_fbx_glues_report=old['px_fbx_glues_report'].rename(columns={'srbnumber': 'molecule_batch_id'})
+                   .assign(target=None, target_='BBB'))
+        cdd = pd.DataFrame({'molecule_batch_identifier': g['srbnumber'], 'plate': 'Pw77', 'date': pd.Timestamp('2026-08-18')})
+        ref, got = (self._load(tables=t, cdd_dates=cdd) for t in (old, new))
+        # uc2 forms its own tranche, and uc7 takes its CDD date
+        self.assertEqual(sorted(got), ['20260616', '20260620', '20260630', '20260818'])
+        self.assertEqual(set(got['20260620'][0]['uniquecontrast']), {'uc2'})
+        self.assertEqual(set(got['20260818'][0]['uniquecontrast']), {uc7})
+        # every tranche is the same as with the old columns
+        for k in ref:
+            pd.testing.assert_frame_equal(got[k][0], ref[k][0])
+            pd.testing.assert_frame_equal(got[k][1], ref[k][1])
 
 
 class TestFbxDates(unittest.TestCase):
@@ -527,18 +558,21 @@ class TestPxSources(unittest.TestCase):
         self.assertEqual(out['Lib Flavor'].tolist(), ['Main', '', ''])
 
     def test_cdd_px_sources_reads_readouts(self):
-        """The protocol rows become (batch, plate, source, date) by readout name, source upper-cased,
-        date read from dd.mm.yyyy; the CDD helpers are faked, so nothing goes over the network."""
+        """The protocol rows become (batch, plate, source, date, ligase, ndown, activity) by readout name,
+        source and ligase upper-cased, date read from dd.mm.yyyy, Nr. Down as a number; the CDD helpers
+        are faked, so nothing goes over the network."""
         rows = [{'readouts': {'11': {'value': 'SRB-0000001-001'}, '12': {'value': 'Pw01'}, '13': {'value': ' Evotec '},
-                              '14': {'value': '18.08.2026'}}},
+                              '14': {'value': '18.08.2026'}, '15': {'value': 'Fbxo31'}, '16': {'value': 7},
+                              '17': {'value': 'Low (2-10)'}}},
                 {'readouts': {'11': {'value': 'SRB-0000002-001'}, '12': {'value': 'Plate1'}}}]
         fake_lib = SimpleNamespace(load_token=lambda path: 'fake-token', make_session=lambda token: 'session')
-        fake_pd = SimpleNamespace(readout_names=lambda s, v, p: {11: 'Molecule-Batch ID', 12: 'MSPlate', 13: 'Source', 14: 'Date'},
+        fake_pd = SimpleNamespace(readout_names=lambda s, v, p: {11: 'Molecule-Batch ID', 12: 'MSPlate', 13: 'Source', 14: 'Date',
+                                                                 15: 'Ligase', 16: 'Nr. Down', 17: 'Cmpd Activity'},
                                   protocol_rows=lambda s, v, p: rows)
         with unittest.mock.patch.dict(sys.modules, {'get_library': fake_lib, 'get_protocol_data': fake_pd}):
             out = fn.cdd_px_sources(121861)
         # one row per protocol row, in the documented columns
-        self.assertEqual(out.columns.tolist(), ['molecule_batch_identifier', 'plate', 'source', 'date'])
+        self.assertEqual(out.columns.tolist(), ['molecule_batch_identifier', 'plate', 'source', 'date', 'ligase', 'ndown', 'activity'])
         self.assertEqual(out['plate'].tolist(), ['Pw01', 'Plate1'])
         # stripped and upper-cased; a missing readout gives NA
         self.assertEqual(out.loc[0, 'source'], 'EVOTEC')
@@ -546,6 +580,70 @@ class TestPxSources(unittest.TestCase):
         # the CDD date as a timestamp; a missing day gives NaT
         self.assertEqual(out.loc[0, 'date'], pd.Timestamp('2026-08-18'))
         self.assertTrue(pd.isna(out.loc[1, 'date']))
+        # the ligase upper-cased, Nr. Down a number, Cmpd Activity as given; missing ones are NA
+        self.assertEqual((out.loc[0, 'ligase'], out.loc[0, 'ndown'], out.loc[0, 'activity']), ('FBXO31', 7, 'Low (2-10)'))
+        self.assertTrue(pd.api.types.is_numeric_dtype(out['ndown']))
+        self.assertTrue(out.loc[1, ['ligase', 'ndown', 'activity']].isna().all())
+
+
+class TestCddMsRows(unittest.TestCase):
+    """cdd_ms_rows — one MS row per compound from the CDD proteomics rows (MS_FROM_CDD and the library
+    Nr. Down / Cmpd Activity). Synthetic ids only."""
+
+    def setUp(self):
+        T = pd.Timestamp
+        self.cdd = pd.DataFrame([
+            # C1: the latest batch (-002) and its latest date win, then the most proteins down; date = earliest of all rows
+            ('SRB-0000001-001', 'Pw01', 'SERAC', T('2026-05-19'), 'FBXO31', 30, 'High (>25)'),
+            ('SRB-0000001-002', 'Pw02', 'SERAC', T('2026-07-24'), 'FBXO31', 1, 'Single (1)'),
+            ('SRB-0000001-002', 'Pw03', 'SERAC', T('2026-07-24'), 'FBXO31', 5, 'Low (2-10)'),
+            ('SRB-0000001-002', 'Pw04', 'SERAC', T('2026-06-01'), 'FBXO31', 9, 'Low (2-10)'),
+            # C2: the BMS row is newer and louder, but an excluded source
+            ('SRB-0000002-001', 'Pw10', 'SERAC', T('2026-07-24'), 'FBXO31', 2, 'Low (2-10)'),
+            ('SRB-0000002-001', 'Pw11', 'BMS', T('2026-08-18'), 'FBXO31', 40, 'High (>25)'),
+            # C3: UBR only; C4: a noisy plate only; C5: a KO plate only (lower case)
+            ('SRB-0000003-001', 'Pw20', 'SERAC', T('2026-07-24'), 'UBR', 4, 'Low (2-10)'),
+            ('SRB-0000004-001', 'Plate12', 'SERAC', T('2025-03-04'), 'FBXO31', 3, 'Low (2-10)'),
+            ('SRB-0000005-001', 'pw30ko', 'SERAC', T('2026-07-24'), 'FBXO31', 6, 'Low (2-10)'),
+            # C6: a row with no date never wins, even with more proteins down; C7: two sources joined
+            ('SRB-0000006-001', 'Pw40', 'SERAC', pd.NaT, 'FBXO31', 50, 'High (>25)'),
+            ('SRB-0000006-001', 'Pw41', 'SERAC', T('2026-05-19'), 'FBXO31', 0, 'Silent'),
+            ('SRB-0000007-001', 'EM_S00016_Q1_H', 'EVOTEC', T('2026-08-18'), 'FBXO31', 1, 'Single (1)'),
+            ('SRB-0000007-001', 'Pw50', 'SERAC', T('2026-07-24'), 'FBXO31', 0, 'Silent'),
+            # not a compound id
+            ('XYZ', 'Pw60', 'SERAC', T('2026-07-24'), 'FBXO31', 2, 'Low (2-10)')],
+            columns=['molecule_batch_identifier', 'plate', 'source', 'date', 'ligase', 'ndown', 'activity'])
+
+    def test_filters_then_one_row_per_compound(self):
+        """Excluded sources, other ligases, noisy plates and KO plates go first; each compound then keeps its
+        latest batch, its latest date, its loudest row; date = its earliest date; origin 'CDD'."""
+        out = fn.cdd_ms_rows(self.cdd, exclude=['BMS'], ligases=['FBXO31'], drop_plates=['Plate12'],
+                             drop_plate_substr=('MLN', 'KO', 'Eval')).set_index('compound')
+        # the MS schema, one row per compound that keeps a row
+        self.assertEqual(out.reset_index().columns.tolist(), fn.FBX_MS_COLS + ['source'])
+        self.assertEqual(sorted(out.index), ['SRB-0000001', 'SRB-0000002', 'SRB-0000006', 'SRB-0000007'])
+        self.assertTrue(out['origin'].eq('CDD').all())
+        # C1: batch -002 on 2026-07-24, the loudest of the two (5), stamped with the earliest date of all its rows
+        self.assertEqual((out.loc['SRB-0000001', 'ndown'], out.loc['SRB-0000001', 'activity']), (5, 'Low (2-10)'))
+        self.assertEqual(out.loc['SRB-0000001', 'date'], pd.Timestamp('2026-05-19'))
+        # C2: the SERAC row, not the excluded BMS one; C6: the dated row; C7: the later EVOTEC row, both sources
+        self.assertEqual((out.loc['SRB-0000002', 'ndown'], out.loc['SRB-0000002', 'source']), (2, 'SERAC'))
+        self.assertEqual((out.loc['SRB-0000006', 'ndown'], out.loc['SRB-0000006', 'date']), (0, pd.Timestamp('2026-05-19')))
+        self.assertEqual((out.loc['SRB-0000007', 'ndown'], out.loc['SRB-0000007', 'source']), (1, 'EVOTEC+SERAC'))
+
+    def test_no_filters(self):
+        """With no filter, every compound id stays, and an excluded-elsewhere BMS row can win."""
+        out = fn.cdd_ms_rows(self.cdd).set_index('compound')
+        # seven compounds; the bad id goes
+        self.assertEqual(len(out), 7)
+        # C2 now takes the newer, louder BMS row
+        self.assertEqual((out.loc['SRB-0000002', 'ndown'], out.loc['SRB-0000002', 'source']), (40, 'BMS+SERAC'))
+
+    def test_empty(self):
+        """No row left gives an empty frame in the MS schema."""
+        out = fn.cdd_ms_rows(self.cdd, ligases=['NONE'])
+        # empty, with the columns
+        self.assertEqual((len(out), out.columns.tolist()), (0, fn.FBX_MS_COLS + ['source']))
 
 
 class TestReadValidatedCmp(unittest.TestCase):

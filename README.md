@@ -75,7 +75,14 @@ output.save_single_low_model(data, params)
 output.save_high_model(data, params)
 output.save_single_low_model(data, params, model=my_clf)        # try another estimator
 output.save_single_low_model(data, params, overwrite=True)      # CORRECT the latest version in place
+output.save_high_model(data, params, dry_run=True)              # CV only: no refit, nothing registered
 ```
+
+`dry_run=True` runs the same CV as a real save (same data, model, folds and seeds), so its
+`roc_auc` / `pr_auc` are the numbers the CLI will register; the vault is never opened. The metrics go
+to `output.<model>_cv` and the out-of-fold predictions (`compound, fold, real_y, pred_y, probas`) to
+`output.non_silent_pred` / `single_low_pred` / `high_pred`. `MS_ActivityClass` cell `7aa0e081` plots
+them for the three models.
 
 The flags share one process on purpose — **never run two saves concurrently**: `Registry` reads the
 whole vault JSON at construction and writes it back whole, so two handles racing on it collide on
@@ -118,11 +125,15 @@ affect the screen and the classifiers alike; the last three only name the regist
 | `PX_DATES_FROM_CDD` | `true` (default): with `PX_SOURCE: rds`, a database experiment that `PX_DATES` does not date takes the CDD `Date` readout of its (batch, plate) pair, matched as for the source: the exact pair, then the `PwNN` plate in the name (`fn.fbx_dates`, `fn.cdd_pair_value`). The database has no date, and `PX_DATES` (Px_interface, 2026-10-21) dates only the experiments of the last Dropbox build, so the build skipped every newer experiment: on 2026-11-19, 823 got a CDD day, which brings 223 library compounds into `MS`. A `PX_DATES` day is the Dropbox export day of the plate. The CDD `Date` is a batch date: the CDD upload files give one value to a group of plates (2026-05-19 covers the plates of the tranches 2026-06-16 to 2026-07-14), so it is neither the screen day nor the export day. The Px database has no date at all, but it inserted the 2026-08-18 plates after the 2026-08-14 plates and before the 2026-10-06 plates, so that day sorts them in the right place. Each new day becomes a tranche (2026-11-19: `20260818` with 818 experiments, `20261007` with 4, `20260724` with 1). `false` skips these experiments (in Px_interface, a missing key also means false). A change needs `DFRAW_OVERWRITE: true` |
 | `DROP_PLATE_SUBSTR` | plate-name substrings dropped from the FBX side, case-insensitive. Default `['MLN', 'KO', 'Eval']`; add `VM` / `BIND` to drop the validation conditions too |
 | `EXCLUDE_SOURCES` | proteomics sources dropped from `df_raw` **and** `MS` on a rebuild, default `['BMS']`. A source is the CDD `MSData - Proteomics activities: Source`, upper-cased (`SERAC` / `BMS` / `EVOTEC`). The old tranches read it from their own metadata (`fn.load_proteomics_data`); the FBX side reads it from CDD by batch and plate (`fn.tag_fbx_sources`). It acts before the per-compound collapse, so a compound keeps its latest screen from a source that stays. It replaces the old `Source == 'SERAC'` rule, so `EVOTEC` stays. Both frames keep a `source` column (NaN: the FBX experiment has no CDD row). A change needs `DFRAW_OVERWRITE: true`; a cached load prints a note when the cache does not match |
-| `CDD_PX_PROTOCOL` | the CDD protocol `MSData - Proteomics activities` (121861), read by `fn.cdd_px_sources` (GET only). Its `Source` readout gives the FBX `source` tags on a rebuild, and the `Px_Source` column of `CHEMLIB_PATH` when `CHEMLIB_COLUMNS` lists it. Its `Date` readout dates the database experiments that `PX_DATES` does not date (`PX_DATES_FROM_CDD`) |
+| `CDD_PX_PROTOCOL` | the CDD protocol `MSData - Proteomics activities` (121861), read by `fn.cdd_px_sources` (GET only). Its `Source` readout gives the FBX `source` tags on a rebuild, and the `Px_Source` column of `CHEMLIB_PATH` when `CHEMLIB_COLUMNS` lists it. Its `Date` readout dates the database experiments that `PX_DATES` does not date (`PX_DATES_FROM_CDD`). Its `Nr. Down` / `Cmpd Activity` readouts (with `Ligase`) give `MS_FROM_CDD` and the `Nr. Down` / `Cmpd Activity` columns of `CHEMLIB_PATH` |
+| `CDD_PX_LIGASES` | the `Ligase` values of the `CDD_PX_PROTOCOL` rows that `MS_FROM_CDD` and the `CHEMLIB_PATH` `Nr. Down` / `Cmpd Activity` columns use, default `[FBXO31]` in the config (absent or `[]` = every ligase). The protocol also holds a UBR / Jurkat screen (272 rows, 258 compounds on 2026-11-24), which MS does not cover |
+| `MS_FROM_CDD` | `true` (default): on a rebuild, a compound that neither the old exports nor the FBX side (Dropbox or Px database) holds takes one `MS` row from the CDD protocol rows (`fn.cdd_ms_rows`: `ndown` / `activity` from `Nr. Down` / `Cmpd Activity` of its latest batch, latest CDD date and most proteins down; `date` = its earliest CDD date, a batch date; `origin` = `CDD`). The rows of `EXCLUDE_SOURCES`, of a ligase not in `CDD_PX_LIGASES`, of the noisy plates (`Plate12`, `Plate15`, `Plate23`) and of the `DROP_PLATE_SUBSTR` plates go first; the control and library filters apply as to every compound. These compounds have no `df_raw` row, so `derive_ms` keeps the CDD values and they are not in any per-gene table (`cxp` of `Px_Universe` leaves them out). `false` = tranches only. Rebuild only. On 2026-11-24 it adds about 1,386 library compounds, mostly the DG27–DG45 plates that only CDD holds |
 | `CHEMLIB_COLLECTIONS` | `serac_df` keeps the cached vault molecules of these CDD collections, default `['AJ', 'AK']`, or of `CHEMLIB_SUBSERIES`. The filter acts when `DATA.load_chemical_lib_df` builds `serac_df`, so a change needs no new pull. A rebuild keeps only the `df_raw` / `MS` compounds of `serac_df`, so a change also changes that cohort |
 | `CHEMLIB_SUBSERIES` | CDD `Subseries` values whose molecules join `serac_df` as well, e.g. `['AC']` (226 FBXO31 glues in no collection). `[]` = collections only |
-| `CHEMLIB_COLUMNS` | the CDD Vault fields that `DATA.load_chemical_lib_df` pulls into `CHEMLIB_PATH` when `CHEMLIB_OVERWRITE` is `true`, in this order (`name` becomes `compound`). The pull reads **every vault molecule** in one walk (`fn.cdd_vault_df`, ~20K molecules, ~2.5 min), so the csv holds the whole vault, and `Collections` (the molecule's collection names joined by `;`, as in the CDD web export) and `Subseries` are always added for the filter. One name is not a CDD field: `Px_Source` is every proteomics source of the compound in `CDD_PX_PROTOCOL`, over all its batches, joined by `+` (e.g. `BMS+SERAC`; NaN = never screened). Remove it from the list to skip that pull. The library drops nothing. A cache without `Collections` (pulled before 2026-11-19) stays whole, with a note. The csv keeps one row per batch; `serac_df` keeps one row per compound, its last batch (highest `molecule_batch_identifier`, e.g. `-002` over `-001`). The cached csv keeps the fields of the last pull, so after you add or remove a name, run once with `CHEMLIB_OVERWRITE: true`. The code needs `name`, `molecule_batch_identifier`, `smiles`, the three `Px_*(yes/no)` fields and `Px_Target_interest`. A name that matches no CDD field gives an empty column and a `WARN` line from `fn.cdd_vault_df` |
+| `CHEMLIB_COLUMNS` | the CDD Vault fields that `DATA.load_chemical_lib_df` pulls into `CHEMLIB_PATH` when `CHEMLIB_OVERWRITE` is `true`, in this order (`name` becomes `compound`). The pull reads **every vault molecule** in one walk (`fn.cdd_vault_df`, ~20K molecules, ~2.5 min), so the csv holds the whole vault, and `Collections` (the molecule's collection names joined by `;`, as in the CDD web export) and `Subseries` are always added for the filter. Three names are not vault fields but readouts of `CDD_PX_PROTOCOL` (`CDD_PX_READOUTS` in `MS_build_ML.py`): `Px_Source` is every proteomics source of the compound, over all its batches, joined by `+` (e.g. `BMS+SERAC`; NaN = never screened); `Nr. Down` / `Cmpd Activity` are one protocol row per compound (`fn.cdd_ms_rows`: its latest batch, then that batch's latest CDD date, then the row with the most proteins down), over the rows of the `CDD_PX_LIGASES` ligases and of every source (NaN = no such row). Remove them from the list to skip the protocol pull. The library drops nothing. A cache without `Collections` (pulled before 2026-11-19) stays whole, with a note. The csv keeps one row per batch; `serac_df` keeps one row per compound, its last batch (highest `molecule_batch_identifier`, e.g. `-002` over `-001`). The cached csv keeps the fields of the last pull, so after you add or remove a name, run once with `CHEMLIB_OVERWRITE: true`. The code needs `name`, `molecule_batch_identifier`, `smiles`, the three `Px_*(yes/no)` fields and `Px_Target_interest`. A name that matches no CDD field gives an empty column and a `WARN` line from `fn.cdd_vault_df` |
 | `VALIDATED_TARGET_FILE` | optional path to the curated glue list of Px_interface: a csv with the columns `genes` and `Batch Molecule-Batch ID`, one row for each validated gene and compound batch. When it is set, `fn.read_validated_cmp` reads it. Its genes replace the CDD-derived `validated_targets` (first token of `Px_Target_interest` for ligase-dependent compounds), as in Px_interface. Its rows become `validated_cmp`, with `compound` = the molecule id of the batch. In `Px_Universe`, `validated_cmp` gives the discovery-curve labels (`9092b849`), the t-SNE stars (`4d934984`) and the flavour table (`a9f41229`). Empty keeps the CDD list, and `validated_cmp` is then `None` |
+| `VALIDATED_DATE_FILE` | optional path to a csv that gives the primary-screen day of each validated glue: `Px_Target_interest` (the target; `ERCC3;GTF2H4` = two targets of one glue), `Px_Target_Date` (`yyyymmdd`) and `MSData - Proteomics activities: Molecule-Batch ID`. `Px_Universe` `b0d66dee` counts each validated neosubstrate at this day (the first day when a target has two rows), but never before the `Batch_Created_Date` of the glue batch in `CHEMLIB_PATH` (a missing batch keeps the file day). The day is earlier than the first MS tranche of the glue (median 3 months for the 2026-11-23 file) |
+| `WHISPERS_HISTGB_FILE` | the HistGB low 1-12 prediction file (17,863 rows: `compound`, `smiles`, `proba_low`, `Reactant-ID 1`) that the Whispers library came from, on Dropbox (read with `params.dbx`). `Px_Universe` `1bea85a4` with `HISTGB_ONLY = 1` keeps in the Whispers bar only the compounds whose canonical smiles (`Chem.CanonSmiles`; without stereo with `IGNORE_STEREO = 1`) is in this file |
 | `NON_SILENT_MODEL_NAME` | MLTrail `experiment_name` for the `ndown > 0` classifier (`--save_non_silent`) |
 | `SINGLELOW_MODEL_NAME` | MLTrail `experiment_name` for the `1 <= ndown <= 12` classifier (`--save_single_low`) |
 | `HIGH_MODEL_NAME` | MLTrail `experiment_name` for the `ndown > 25` classifier (`--save_high`) |
@@ -157,6 +168,54 @@ should be used with `sklearn.utils.parallel.Parallel` ``. sklearn emits it when 
 snapshot it captured was empty — and `_FuncWrapper` clears that *global* list on every task, so the
 threading backend's 8 threads race into an empty snapshot constantly (123,720 lines / 39 MB in one
 log). Unlike the loky warning it costs nothing: the config still propagates and the R² is identical.
+
+### Scoring a library with the ADME + Px models (`python/score_library.py`)
+--------------------------------------------------------------------------
+
+Scores any csv with a `compound` and a `smiles` column (it aborts at once without them) using the
+MLTrail models that the **ADME_ML interface** serves,
+plus the Px activity classifiers of config `SCORE_EXTRA_IDS`. One row per input compound:
+`<endpoint>_pred` + `<endpoint>_confidence` for the 11 ADME endpoints, then `<model>_pred` +
+`<model>_confidence` per extra classifier.
+
+| what | where it comes from |
+|---|---|
+| value, 8 endpoints | chemprop `adme_<ep>_cp` (config `webapp.value_model`) |
+| value, ppb / chromlogd / epsa | RF `adme_<ep>_h237` |
+| confidence, every endpoint | RF `adme_<ep>_h237`: `exp(-clip(a + b*uq_std + d_pub + d_train, 0) / rmse_cv)` |
+| extra classifiers | `P(positive class)`, confidence = the decision margin `|2p - 1|` |
+
+Every pin (`MLTRAIL_VAULT`, `MLTRAIL_IDS`, `value_model`, `ADME_ENDPOINTS`) is read from the
+ADME_ML config named by `ADME_CONFIG`, never copied here, so a repin there changes the next run.
+
+```bash
+python python/score_library.py \
+    --in  output/enumeration/20261214_largeTango/20261214_largeTango.csv \
+    --out output/enumeration/20261214_largeTango/20261214_largeTango_preds.csv
+```
+
+Detached, for a big library:
+
+```bash
+screen -dmS score_tango bash -c '
+  source ~/miniconda3/etc/profile.d/conda.sh && conda activate ML && cd /home/gtamo/MS_ML
+  python python/score_library.py \
+      --in  output/enumeration/20261214_largeTango/20261214_largeTango.csv \
+      --out output/enumeration/20261214_largeTango/20261214_largeTango_preds.csv \
+      2>&1 | tee output/enumeration/20261214_largeTango/20261214_score_library.log'
+```
+
+Useful flags: `--limit N` (smoke test on the first N compounds), `--no_chemprop` (every value from
+RF, about half the time), `--chunk` / `--n_jobs` / `--dist_chunk` / `--cp_rows` (the config
+`SCORE_*` defaults).
+
+The run writes one parquet per stage into `<out>_work` and skips a stage that is already there, so
+a stopped run continues where it stopped. **Delete the work dir to force a full redo.**
+
+Measured on this box (256 threads, RTX A6000), for 498,786 compounds: H237 features ~28 min, the
+11 RF endpoints ~20 min, the reference fingerprints ~15 min, the Tanimoto distances ~35 min, the 8
+chemprop calls ~1.5–2 h — **about 3–4 h in all**, or ~1.5 h with `--no_chemprop`. The two heaviest
+distance blocks (hlm, mlm, rlm, caco2, mdck) measure against 270k–330k reference compounds.
 
 ### Pulling data files from Dropbox
 -----------------------------------

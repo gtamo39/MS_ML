@@ -72,6 +72,8 @@ CHEMLIB_COLUMNS = ['name', 'molecule_batch_identifier', 'smiles', 'Px_repetition
                    'Px_Ligase_dependent(yes/no)', 'Px_NameLigase_dependent', 'Px_Target_info', 'Px_Target_interest',
                    'Largest_Vector', 'Largest_Vector_Lenght', 'Lib ID', 'Lib Flavor']
 CHEMLIB_COLLECTIONS = ['AJ', 'AK']
+# CHEMLIB_COLUMNS names that are readouts of the CDD protocol CDD_PX_PROTOCOL, not vault fields
+CDD_PX_READOUTS = ('Px_Source', 'Nr. Down', 'Cmpd Activity')
 
 # Deployable activity classifiers as prototyped in MS_ActivityClass. RF, not the HGBC the older
 # 1-12 / not-high entries use — hence the _rf suffix on the non-silent / 1-12 registry names.
@@ -242,26 +244,37 @@ class DATA():
          the CDD protocol CDD_PX_PROTOCOL, over all its batches (fn.cdd_px_sources, upper-cased, joined by
          '+', e.g. BMS+SERAC; NaN = never screened). Nothing drops here: EXCLUDE_SOURCES acts in
          load_proteomics_data.
+        -Nr. Down / Cmpd Activity in CHEMLIB_COLUMNS are CDD_PX_PROTOCOL readouts too: one row per
+         compound by fn.cdd_ms_rows (latest batch, its latest CDD date, then the most proteins down),
+         over the rows of the CDD_PX_LIGASES ligases and of every source (NaN = no such row). MS gets
+         its own copy in load_proteomics_data (MS_FROM_CDD), with EXCLUDE_SOURCES applied.
         -Derive the validated / devalidated target lists from Px_Ligase_dependent + Px_Target_interest.
          When VALIDATED_TARGET_FILE names the curated glue list (a csv with the columns genes and
          Batch Molecule-Batch ID, one row per validated gene and compound batch; fn.read_validated_cmp),
          its genes replace the validated list, as in Px_interface, and its rows become validated_cmp,
          with compound = the molecule id. Empty keeps the CDD-derived list and leaves validated_cmp None.
-        param class params: PARAMS instance (CHEMLIB_OVERWRITE, CHEMLIB_PATH, CHEMLIB_COLUMNS, CHEMLIB_COLLECTIONS, CHEMLIB_SUBSERIES, CDD_PX_PROTOCOL, VALIDATED_TARGET_FILE)
+        param class params: PARAMS instance (CHEMLIB_OVERWRITE, CHEMLIB_PATH, CHEMLIB_COLUMNS, CHEMLIB_COLLECTIONS, CHEMLIB_SUBSERIES, CDD_PX_PROTOCOL, CDD_PX_LIGASES, VALIDATED_TARGET_FILE)
         return None:
         """
         if params.CHEMLIB_OVERWRITE:
             # the whole vault, with the two fields of the library filter below (fn.cdd_vault_df names Collections 'collection')
             cols = list(getattr(params, 'CHEMLIB_COLUMNS', CHEMLIB_COLUMNS))
             cols += [c for c in ('Collections', 'Subseries') if c not in cols]
-            lib = (fn.cdd_vault_df([{'Collections': 'collection'}.get(c, c) for c in cols if c != 'Px_Source'])
+            lib = (fn.cdd_vault_df([{'Collections': 'collection'}.get(c, c) for c in cols if c not in CDD_PX_READOUTS])
                    .rename(columns={'name': 'compound', 'collection': 'Collections'}))
-            # Px_Source, when listed: every proteomics source of the compound in CDD, over all its batches
+            # the protocol readouts, when listed, come from the CDD proteomics rows
+            px = fn.cdd_px_sources(params.CDD_PX_PROTOCOL) if set(CDD_PX_READOUTS) & set(cols) else None
+            # Px_Source: every proteomics source of the compound in CDD, over all its batches
             if 'Px_Source' in cols:
-                src = fn.cdd_px_sources(params.CDD_PX_PROTOCOL)
-                src = src.groupby(src['molecule_batch_identifier'].str.extract(r'^(\w+-\d+)', expand=False))['source'].agg(fn.join_sources)
+                src = px.groupby(px['molecule_batch_identifier'].str.extract(r'^(\w+-\d+)', expand=False))['source'].agg(fn.join_sources)
                 print(f'> Px_Source from CDD protocol {params.CDD_PX_PROTOCOL}: {src.value_counts().to_dict()} compounds')
                 lib['Px_Source'] = lib['compound'].map(src)
+            # Nr. Down / Cmpd Activity: one CDD row per compound, in the CDD_PX_LIGASES rows of every source (fn.cdd_ms_rows)
+            if {'Nr. Down', 'Cmpd Activity'} & set(cols):
+                act = fn.cdd_ms_rows(px, ligases=[l.upper() for l in (getattr(params, 'CDD_PX_LIGASES', None) or [])] or None)
+                print(f'> Nr. Down / Cmpd Activity from CDD protocol {params.CDD_PX_PROTOCOL}: {act["activity"].value_counts().to_dict()} compounds')
+                lib = lib.assign(**{c: lib['compound'].map(act.set_index('compound')[k])
+                                    for c, k in (('Nr. Down', 'ndown'), ('Cmpd Activity', 'activity')) if c in cols})
             lib[[{'name': 'compound'}.get(c, c) for c in cols]].to_csv(params.CHEMLIB_PATH, sep=',', index=False)
         self.serac_df = pd.read_csv(params.CHEMLIB_PATH)
 
@@ -339,12 +352,18 @@ class DATA():
          (fn.load_proteomics_data); the FBX side from the CDD protocol CDD_PX_PROTOCOL, by batch and
          plate (fn.tag_fbx_sources). df_raw and MS keep a source column. A change of EXCLUDE_SOURCES
          needs a rebuild; a cached load only says when the cache does not match it.
+        -MS_FROM_CDD (default true): a compound that neither the old exports nor the FBX side holds takes
+         one MS row from the CDD protocol rows (fn.cdd_ms_rows: Nr. Down / Cmpd Activity of its latest
+         batch, latest CDD date, most proteins down; date = its earliest CDD date; origin 'CDD'). The rows
+         of EXCLUDE_SOURCES, of a ligase not in CDD_PX_LIGASES, of the noisy plates and of the
+         DROP_PLATE_SUBSTR plates go first. These compounds have no df_raw row, so derive_ms keeps the
+         CDD values; the control and library filters below apply to them as to the others.
         -Either way, config EXCLUDE_DATES tranches and then the cm2rm compounds are dropped from
          df_raw AND MS (see drop_excluded_dates / drop_cm2rm) — in memory, never from the cache.
          So build cm2rm first: call get_contaminants_and_controls before this.
         -Last, derive_ms recomputes MS ndown / activity / ms_score from the filtered df_raw. The
          cache keeps the delivered values, so the parquets need no rebuild for this.
-        param class params: PARAMS instance (DFRAW_OVERWRITE, RAW_/CLEAN_PROTEOMICS_PATH, PX_*, PX_SOURCE, PX_DATES_FROM_CDD, RDS_*, FBX_DIR, DROP_PLATE_SUBSTR, EXCLUDE_SOURCES, CDD_PX_PROTOCOL, MS_PATH, DFRAW_PATH, EXCLUDE_DATES, DROP_CM2RM, DERIVE_MS)
+        param class params: PARAMS instance (DFRAW_OVERWRITE, RAW_/CLEAN_PROTEOMICS_PATH, PX_*, PX_SOURCE, PX_DATES_FROM_CDD, RDS_*, FBX_DIR, DROP_PLATE_SUBSTR, EXCLUDE_SOURCES, CDD_PX_PROTOCOL, CDD_PX_LIGASES, MS_FROM_CDD, MS_PATH, DFRAW_PATH, EXCLUDE_DATES, DROP_CM2RM, DERIVE_MS)
         return None:
         """
         excl = [s.upper() for s in (getattr(params, 'EXCLUDE_SOURCES', ['BMS']) or [])]
@@ -365,16 +384,17 @@ class DATA():
         # -------------------
         # Old data (CDD Vault / Database exports)
         # -------------------
+        _bad = ['Plate12', 'Plate15', 'Plate23']       # noisy plates: out of df_raw, and out of the CDD complement below
         df_raw_20260429, MS20260429 = fn.load_proteomics_data(
             params.RAW_PROTEOMICS_PATH,
             params.CLEAN_PROTEOMICS_PATH,
-            drop_plates=['Plate12', 'Plate15', 'Plate23'],
+            drop_plates=_bad,
             exclude_sources=excl,                      # EXCLUDE_SOURCES, on the metadata Source
         )
         df_raw_20260520, MS20260520 = fn.load_proteomics_data(
             params.dbx(params.PX_20260520_DB),         # raw per-gene table (Database export)
             params.dbx(params.PX_20260520_CDDVAULT),   # metadata table (Vault export: SMILES, Collections)
-            drop_plates=['Plate12', 'Plate15', 'Plate23'],
+            drop_plates=_bad,
             mode='cddvault',                           # Collections recipe (drops PROTACs), join on 'Batch Molecule-Batch ID'
             collections=getattr(params, 'CHEMLIB_COLLECTIONS', CHEMLIB_COLLECTIONS),
             exclude_sources=excl,
@@ -382,7 +402,7 @@ class DATA():
         df_raw_20260529, MS20260529 = fn.load_proteomics_data(
             params.dbx(params.PX_20260529_DB),
             params.dbx(params.PX_20260529_CDDVAULT),
-            drop_plates=['Plate12', 'Plate15', 'Plate23'],
+            drop_plates=_bad,
             mode='cddvault',
             collections=getattr(params, 'CHEMLIB_COLLECTIONS', CHEMLIB_COLLECTIONS),
             exclude_sources=excl,
@@ -466,11 +486,24 @@ class DATA():
         if _miss_ms: print(f'  [warn] MS cols NOT populated from FBX (set NaN): {_miss_ms}')
 
         # -------------------
+        # CDD complement (MS_FROM_CDD): a compound that no tranche holds takes its CDD Nr. Down / Cmpd Activity;
+        # it has no df_raw row, so derive_ms keeps these values
+        # -------------------
+        _lig = [l.upper() for l in (getattr(params, 'CDD_PX_LIGASES', None) or [])] or None
+        MS_cdd = fn.cdd_ms_rows(_src, exclude=excl, ligases=_lig, drop_plates=_bad, drop_plate_substr=_plates)
+        MS_cdd = MS_cdd[~MS_cdd['compound'].isin(set(self.MS['compound']) | set(MS_fbx['compound']))].reindex(columns=self.MS.columns)
+        if getattr(params, 'MS_FROM_CDD', True):
+            print(f'> MS from CDD protocol {params.CDD_PX_PROTOCOL}: {len(MS_cdd):,} compounds that no tranche holds, before the library '
+                  f'and control filters | ligases {_lig or "all"} | activity {MS_cdd["activity"].value_counts().to_dict()}')
+        else:
+            MS_cdd = MS_cdd.iloc[:0]
+
+        # -------------------
         # Merging
         # -------------------
         self.df_raw = pd.concat([self.df_raw, df_raw_fbx], ignore_index=True).drop_duplicates()
         self.df_raw = fn.keep_latest_batch_per_compound(self.df_raw)   # collapse batches post-FBX too
-        self.MS = fn.collapse_ms_latest_measurement(pd.concat([self.MS, MS_fbx], ignore_index=True))
+        self.MS = fn.collapse_ms_latest_measurement(pd.concat([self.MS, MS_fbx, MS_cdd], ignore_index=True))
 
         ## 2026-06-01 holds a single compound — fold it into the 2026-06-16 tranche
         self.MS.loc[self.MS['date'] == pd.Timestamp('2026-06-01'), 'date'] = pd.Timestamp('2026-06-16')
@@ -481,7 +514,7 @@ class DATA():
         self.df_raw = self.df_raw[self.df_raw['compound'].isin(self.serac_df['compound'])]
         self.df_raw['source'] = self.df_raw['source'].astype('category')   # a few values on ~60M rows
         print(f'> sources: MS {self.MS["source"].value_counts(dropna=False).to_dict()} compounds '
-              f'| excluded: {excl}')
+              f'| excluded: {excl} | from CDD only: {int(self.MS["origin"].eq("CDD").sum()):,}')
 
         self.MS.to_parquet(params.MS_PATH, index=False)
         self.df_raw.to_parquet(params.DFRAW_PATH, index=False)
@@ -632,13 +665,16 @@ class OUTPUT():
         self.gene_metrics = None
         self.non_silent_cv = None
         self.non_silent_model_id = None
+        self.non_silent_pred = None
         self.single_low_cv = None
         self.single_low_model_id = None
+        self.single_low_pred = None
         self.high_cv = None
         self.high_model_id = None
+        self.high_pred = None
 
     def save_non_silent_model(self, data, params, model=None, folds=5, name=None,
-                              overwrite=False, comment=None):
+                              overwrite=False, comment=None, dry_run=False):
         """
         -Train and register the deployable non-silent ("active") binary classifier:
          label = ndown > 0 over the whole library (see _save_activity_model for the rest).
@@ -648,16 +684,18 @@ class OUTPUT():
         param str name: MLTrail experiment_name; None -> config NON_SILENT_MODEL_NAME
         param bool overwrite: reset the latest version instead of appending one
         param str comment: free-text note stored on this version (None -> field omitted)
-        return None: metrics land in self.non_silent_cv, the id in self.non_silent_model_id
+        param bool dry_run: CV only — no refit, nothing registered (self.non_silent_model_id stays None)
+        return None: metrics land in self.non_silent_cv, the CV predictions in
+         self.non_silent_pred, the id in self.non_silent_model_id
         """
-        self.non_silent_cv, self.non_silent_model_id = self._save_activity_model(
+        self.non_silent_cv, self.non_silent_model_id, self.non_silent_pred = self._save_activity_model(
             data, params, label=(data.MS['ndown'] > 0),
             name=name or getattr(params, 'NON_SILENT_MODEL_NAME', NON_SILENT_NAME),
             task='activity_non_silent_binary', positive='ndown > 0',
-            model=model, folds=folds, overwrite=overwrite, comment=comment)
+            model=model, folds=folds, overwrite=overwrite, comment=comment, dry_run=dry_run)
 
     def save_single_low_model(self, data, params, model=None, folds=5, name=None,
-                              overwrite=False, comment=None):
+                              overwrite=False, comment=None, dry_run=False):
         """
         -Train and register the deployable single/low-activity binary classifier:
          label = 1 <= ndown <= 12, i.e. compounds that degrade something but stay selective —
@@ -668,16 +706,18 @@ class OUTPUT():
         param str name: MLTrail experiment_name; None -> config SINGLELOW_MODEL_NAME
         param bool overwrite: reset the latest version instead of appending one
         param str comment: free-text note stored on this version (None -> field omitted)
-        return None: metrics land in self.single_low_cv, the id in self.single_low_model_id
+        param bool dry_run: CV only — no refit, nothing registered (self.single_low_model_id stays None)
+        return None: metrics land in self.single_low_cv, the CV predictions in
+         self.single_low_pred, the id in self.single_low_model_id
         """
-        self.single_low_cv, self.single_low_model_id = self._save_activity_model(
+        self.single_low_cv, self.single_low_model_id, self.single_low_pred = self._save_activity_model(
             data, params, label=data.MS['ndown'].between(1, 12),
             name=name or getattr(params, 'SINGLELOW_MODEL_NAME', SINGLE_LOW_NAME),
             task='activity_single_low_binary', positive='1 <= ndown <= 12',
-            model=model, folds=folds, overwrite=overwrite, comment=comment)
+            model=model, folds=folds, overwrite=overwrite, comment=comment, dry_run=dry_run)
 
     def save_high_model(self, data, params, model=None, folds=5, name=None,
-                        overwrite=False, comment=None):
+                        overwrite=False, comment=None, dry_run=False):
         """
         -Train and register the deployable high-activity binary classifier:
          label = ndown > 25, the High (>25) activity bin (see _save_activity_model for the rest).
@@ -687,16 +727,18 @@ class OUTPUT():
         param str name: MLTrail experiment_name; None -> config HIGH_MODEL_NAME
         param bool overwrite: reset the latest version instead of appending one
         param str comment: free-text note stored on this version (None -> field omitted)
-        return None: metrics land in self.high_cv, the id in self.high_model_id
+        param bool dry_run: CV only — no refit, nothing registered (self.high_model_id stays None)
+        return None: metrics land in self.high_cv, the CV predictions in self.high_pred,
+         the id in self.high_model_id
         """
-        self.high_cv, self.high_model_id = self._save_activity_model(
+        self.high_cv, self.high_model_id, self.high_pred = self._save_activity_model(
             data, params, label=(data.MS['ndown'] > 25),
             name=name or getattr(params, 'HIGH_MODEL_NAME', HIGH_NAME),
             task='activity_high_binary', positive='ndown > 25',
-            model=model, folds=folds, overwrite=overwrite, comment=comment)
+            model=model, folds=folds, overwrite=overwrite, comment=comment, dry_run=dry_run)
 
     def _save_activity_model(self, data, params, label, name, task, positive, model=None,
-                             folds=5, overwrite=False, comment=None):
+                             folds=5, overwrite=False, comment=None, dry_run=False):
         """
         -Train and register one deployable binary activity classifier: the caller supplies the
          label mask over data.MS, features are MF_features (whatever FEATURES_TYPE is).
@@ -711,7 +753,10 @@ class OUTPUT():
         param str name: MLTrail experiment_name (the entry the version is appended to)
         param str task/positive: bundle metadata documenting what was learnt
         param str comment: free-text note; MLTrail drops the field when it is None
-        return tuple: (CV metrics dict, MLTrail model id)
+        param bool dry_run: stop after the CV — no refit, the registry is not opened or written;
+         the CV numbers are the ones a real run would register (same data, model, folds, seeds)
+        return tuple: (CV metrics dict, MLTrail model id or None on a dry run,
+         CV predictions df: compound, fold, real_y, pred_y, probas)
         """
         ML_data = data.MS.copy()
         ML_data['label'] = np.asarray(label, dtype=int)   # positional: MS may carry a duplicated index
@@ -728,6 +773,9 @@ class OUTPUT():
             v=False, ctf=0.5, impute_by_mean=False)
         cv = ML_Class.metrics_from_pred_df(cv_pred)
         print(f"> CV roc_auc={cv['roc_auc']:.3f}  pr_auc={cv['pr_auc']:.3f}")
+        if dry_run:
+            print(f'> dry run: "{name}" not refitted, nothing registered')
+            return cv, None, cv_pred
 
         ## refit on the whole library; MLTrail joblib-dumps the bundle into the vault
         clf.fit(ML_data[feat_cols], ML_data['label'])
@@ -757,7 +805,7 @@ class OUTPUT():
                   'new version of' if model_id else 'registered')
         print(f'> {action} MLTrail model id={new_id} "{name}" '
               f'({len(train_set):,} training rows archived)')
-        return cv, new_id
+        return cv, new_id, cv_pred
 
     def run_gene_screen(self, data, params, genes, out_path=None, model_params=None, folds=5,
                         min_compounds=20, n_processes=None, n_jobs_per_process=8, seed=0, resume=True):

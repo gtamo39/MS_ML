@@ -57,6 +57,7 @@ FBX_DIR: /mnt/c/Users/gtamo/Serac Biosciences Dropbox/Serac_team/4_Data_Sciences
 
 
 VALIDATED_TARGET_FILE: /home/gtamo/Px_interface/data/20261118_JSC_glueTarget_list.csv              # curated glue list: csv with genes + Batch Molecule-Batch ID, one row per gene and batch; its genes REPLACE the CDD validated targets, its rows give validated_cmp
+VALIDATED_DATE_FILE: tmp/20261123_DF_Px_Glues_Date_Primary_Screening.csv              # primary-screen day of each validated glue: csv with Px_Target_interest (';' = two targets of one glue) + Px_Target_Date (yyyymmdd) + the glue batch; dates the validated line of Px_Universe b0d66dee, never before the created day of that batch
 
 # Where the FBX side comes from. 'rds' reads the Px database (px_fbx_measure / px_fbx_glues /
 # px_fbx_report / px_fbx_glues_report) + PX_ARCHIVE_DIR for the experiments it lacks, and takes the
@@ -76,6 +77,8 @@ PX_DATES: /home/gtamo/Px_interface/data/PX_dates.csv       # experiment -> plate
 PX_ARCHIVE_DIR: /home/gtamo/Px_interface/data/px_archive   # Dropbox FBX rows the database lacks
 PX_DATES_FROM_CDD: true              # an rds experiment that PX_DATES does not date takes the CDD 'Date' (batch date)
                                      # of its (batch, plate) pair; false = skip it, as Px_interface does. Rebuild only
+MS_FROM_CDD: true                    # a compound that no tranche holds (Dropbox / Px database) takes its CDD 'Nr. Down' /
+                                     # 'Cmpd Activity' into MS (origin 'CDD'; fn.cdd_ms_rows); false = tranches only. Rebuild only
 PLATE_DATE_OVERRIDES: {}              # plate -> 'YYYY-MM-DD' for plates absent from source exports
                                       # (Pw58/60/61/62 now resolve via the 0520 DB export -> 2026-05-20)
 
@@ -101,6 +104,7 @@ HOT_TARGETS: /home/gtamo/MS_ML/data/hot_targets/20261105_hot_targets.csv   # gen
 PHARMA_R2_CUTOFF: 0.08
 MUSIC_SET: output/enumeration/20260429/sdf/20260429_Music_1K.sdf
 FLAVOR_LIB: output/enumeration/202605_FlavorLib/202605_flavorlib.csv
+WHISPERS_HISTGB_FILE: /mnt/c/Users/gtamo/Serac Biosciences Dropbox/Serac_team/4_Data_Sciences/15_ML/predictions/Discreet_68_SRB-386_amides/prediction-based filtered library/20260716_low_1_12_17K_HistGB.csv   # HistGB low 1-12 predictions (17K, smiles) that the Whispers library came from; read with params.dbx in Px_Universe 1bea85a4
 CHEMLIB_PATH: data/chemical_libs/SERAC_lib.csv
 CHEMLIB_COLLECTIONS: ['AJ', 'AK']   # serac_df = the cached vault molecules of these CDD collections, or of CHEMLIB_SUBSERIES;
 CHEMLIB_SUBSERIES: ['AC']          # a change needs no new pull; on a rebuild, df_raw / MS keep only serac_df compounds
@@ -124,7 +128,10 @@ CHEMLIB_COLUMNS:
 - Actual amount
 - Batch_Created_Date
 - Px_Source                     # not a CDD field: the compound's proteomics sources in CDD_PX_PROTOCOL (e.g. BMS+SERAC)
+- Nr. Down                      # not a CDD field: CDD_PX_PROTOCOL readout, one row per compound (fn.cdd_ms_rows)
+- Cmpd Activity                 # not a CDD field: CDD_PX_PROTOCOL readout, one row per compound (fn.cdd_ms_rows)
 CDD_PX_PROTOCOL: 121861       # CDD protocol 'MSData - Proteomics activities': its Source gives CHEMLIB Px_Source and the FBX source tags
+CDD_PX_LIGASES: [FBXO31]      # Ligase of the CDD_PX_PROTOCOL rows that MS_FROM_CDD and CHEMLIB Nr. Down / Cmpd Activity use (UBR/Jurkat = another screen); [] = every ligase
 SRB_PNG_DIR: data/srb_png            # one <compound>.png structure per SRB id (fn.plot_volcano_pareto)
 DFRAW_PATH: output/MS/df_raw.parquet
 MS_PATH: output/MS/MS.parquet
@@ -150,7 +157,7 @@ CONTROLS:
 # control_compounds (CONTROLS above) | contaminants (the CONTAMINANTS csv). A `parts=` argument
 # to DATA.get_contaminants_and_controls, or --cm2rm on the CLI, overrides this.
 CM2RM_PARTS: [contaminants, fbx_independent] # [contaminants, fbx_independent] # [contaminants]
-DROP_CM2RM: false              # drop cm2rm from df_raw AND MS at load (in memory; parquets keep them),
+DROP_CM2RM: true              # drop cm2rm from df_raw AND MS at load (in memory; parquets keep them),
                               # so every downstream step inherits it — false keeps them in the frames
 
 # disease association research:
@@ -163,7 +170,7 @@ STOCK_PWS: WX-SRCBS
 STOCK_SHEET: Solid(II)
 STOCK_ID_COL: Batch Molecule Batch ID   # batch id (SRB-XXXXXXX-NNN); compound = its SRB-XXXXXXX prefix
 
-GENE_SAR_OUT: output/MS/20260812_geneSAR_R2_full_genome.csv   # per-gene screen results (resumable: delete to redo)
+GENE_SAR_OUT: output/MS/20261202_geneSAR_R2_full_genome.csv   # per-gene screen results (resumable: delete to redo)
 EXCLUDE_DATES: [] # ['2026-08-13']   # tranches dropped from df_raw AND MS at load (in memory; parquets keep them)
 EXCLUDE_SOURCES: ['BMS'] # []      # proteomics sources (CDD Source, upper-case: SERAC / BMS / EVOTEC) dropped from df_raw AND MS
                               # before the per-compound collapse; a change needs a rebuild (DFRAW_OVERWRITE: true)
@@ -188,11 +195,21 @@ STANDOUT_REPORT_DBX: predictions/standout_reports/   # appended to DROPBOX_ML
 STANDOUT_REPORT_LOC: output/MS/standout_reports      # local copy before the push
 STANDOUT_REPORT_MAX: 10     # volcanoes DRAWN per report, top d_any first (0 = all); the table lists every row
 
-CHEMLIB_OVERWRITE: false
-DFRAW_OVERWRITE: false
+CHEMLIB_OVERWRITE: true
+DFRAW_OVERWRITE: true
 
 # Saved MLTrail models:
 FEATURES_TYPE: H237 # prevalence
 NON_SILENT_MODEL_NAME: Px_activity_non_silent_rf_H237
 SINGLELOW_MODEL_NAME: Px_activity_1_12_rf_H237 
 HIGH_MODEL_NAME: Px_activity_high_25    # ndown > 25 classifier (--save_high)
+
+# ---- Library scoring with the ADME_ML MLTrail models (python/score_library.py) ----
+# The pins stay in the ADME_ML config: MLTRAIL_VAULT, MLTRAIL_IDS (rf + chemprop), ADME_ENDPOINTS,
+# webapp.value_model and webapp.endpoint_order. A repin there changes the next run here.
+ADME_CONFIG: /home/gtamo/ADME_ML/config/config.yaml
+SCORE_EXTRA_IDS: [19, 18]     # MLTrail classifiers scored beside the ADME endpoints: Px_activity_1_12_rf_H237, Px_activity_non_silent_rf_H237
+SCORE_CHUNK: 20000            # compounds per featurize / predict chunk
+SCORE_DIST_CHUNK: 2000        # query rows per Tanimoto block (the block holds dist_chunk x n_reference floats)
+SCORE_CP_ROWS: 100000         # rows per chemprop call
+SCORE_N_JOBS: 32              # threads for the per-tree predictions, processes for the H237 features
